@@ -1,110 +1,49 @@
 # operahpc_tfgr
 
-Standalone C++17 fuel-performance code for the OperaHPC project: simulates fission gas
-release (FGR) during a LOCA on a VVER-1000 fuel rod, using the multi-slice surrogate
-reduced-order models developed in WP6 (CEA Task 6.2) and the simulation strategy of
-Task 7.3.
+Python estimate of transient fission gas release (tFGR) for one VVER‑1000 fuel rod
+during a loss-of-coolant accident. It follows the standalone strategy in
+`34bis_Barani_T73_PM2026_v1.pdf`, uses the rupture stress calibrated in
+`D6.2`, and loads the trained neural network in `ROM_base/`.
 
-## Build
+## Calculation assumptions and output
 
-```bash
-cmake -S . -B build && cmake --build build -j
-```
+- The HBS fraction is interpolated from slide 4, using local burnup as a proxy
+  for effective burnup. The gas inventory uses midpoint-bounded annuli, 22 equal
+  axial slices, and a solid cylindrical pellet. The share of local stored gas
+  assigned to HBS is proportional to its volume fraction; GALILEE does not
+  resolve how much stored gas is in HBS pores.
+- The ROM uses each active annulus's pore radius and a uniform HBS porosity of
+  0.05. Its radius training range is 0.60–0.90 µm; radii outside it are
+  reported and left as extrapolations. The pure-xenon Van Brutzel–Castelier EOS uses a fixed atomic
+  volume of 150 Å³/atom (the Noirot reference in the supplied EOS). It computes
+  EOC pore pressure from GALILEE `TBA` and transient pore pressure from the
+  RELAP outer temperature. GALILEE `PGAS` gives the pre-LOCA external pressure;
+  RELAP gap pressure gives the external pressure during LOCA. The NN input is
+  the **dimensionless**
+  `(p_pore - p_gap) / (rupture_stress + p_gap)` from the elastic correction. 
+  The default rupture stress is **275 MPa** from the NFIR-V
+  annealing calibration. It is a local tensile stress, not a pore pressure.
+  Use `--atomic-volume-a3` and `--rupture-stress-mpa` to vary these assumptions.
+- The delivered checkpoint is `ROM_base/Neural_Network/Script_Neural_Network/assessment/modele_entraine_full.pth`.
+  The simulator evaluates the continuous network without forced zero/full
+  release cutoffs. Outside the training range it uses the network's unvalidated
+  extrapolation. Each slice retains its peak released fraction and subtracts
+  the ROM fraction evaluated at the GALILEE EOC state.
 
-Requires CMake ≥ 3.16 and a C++17 compiler. No external dependencies — the project is
-deliberately stdlib-only.
+## Jernkvist HBS rupture comparison
 
-## Run
+`--compare-jernkvist` also works with `--pore-radius-profile`. It adds
+`Jernkvist_tFGR_step`, `Jernkvist_FGR_cumulative`, and
+`Jernkvist_FGR_of_rod_produced` to the same time series. The comparison
+uses equation (22) of [Jernkvist (2019)](https://doi.org/10.1051/epjn/2019030)
+(`epjn190024.pdf`), the paper's 21 MPa HBS ligament strength, and its
+temperature-dependent capillary term. Both models use the same HBS cells,
+gas inventory, pore pressure and gap confinement. The threshold model 
+releases a cell's assigned HBS inventory on first
+rupture; it is a comparison of HBS rupture laws rather than a simulation
+of all FRAPCON/FRAPTRAN gas-release mechanisms.
 
-The executable `tfgr` has two operating modes, selected by the keys present in
-`config.txt`:
-
-### Legacy CSV mode (default)
-
-Two-way CSV loop driven by a single (time, temperature) trajectory.
-
-```bash
-./build/tfgr history.csv config.txt output.csv
-```
-
-`config.txt` requires `model=Delauney|NN`, `porosity`, `radius`; `nn_model=...` is
-required when `model=NN`.
-
-### LOCA driver mode (Task 7.3)
-
-Multi-slice rod-level FGR driven by the GALILEE radial outputs and a RELAP5 thermal
-transient. Set these extra keys in `config.txt` to enable:
-
-| Key          | What it points at                                    |
-|--------------|------------------------------------------------------|
-| `fa_number`  | Fuel assembly to simulate, e.g. `_00415`               |
-| `fr_input`   | GALILEE FR input `.dat` for that assembly            |
-| `rad_fg`     | Matching `*_rad_FG_*.dat`                            |
-| `relap_plot` | RELAP5 `.5tm` plot file (e.g. `5tm.491`)             |
-
-The driver integrates each axial slice independently against its own RELAP5 temperature
-column, computes the pore-gas pressure with the Van Brutzel–Castelier EOS, and
-aggregates per-slice increments to rod-level FGR via slice-mass-weighted averaging.
-The output CSV has columns `time_s,T_clad_K,P_gap_MPa,tFGR_step,FGR_cumulative`.
-
-A complete example `config.txt`:
-
-```
-model=Delauney
-porosity=0.05
-radius=0.5
-fa_number=_00415
-fr_input=/path/to/VVER_Temelin_18M_Standard-clad_FR_input_LOCA_EOC_Ax22.dat
-rad_fg=/path/to/VVER_Temelin_18M_Standard-clad_rad_FG_LOCA_EOC_Ax22.dat
-relap_plot=/path/to/5tm.491
-```
-
-### Validation hook (Jernkvist-2019)
-
-Append a fourth positional argument pointing at a 5-column reference CSV to diff
-against after a LOCA run; the executable exits non-zero if `max_abs_error > 0.10`:
-
-```bash
-./build/tfgr history.csv config.txt output.csv /path/to/jernkvist_ref.csv
-```
-
-## Tests
-
-```bash
-ctest --test-dir build --output-on-failure
-```
-
-A single ctest target, `test_validator`, exercises the Jernkvist diff path. Tests do
-not require network or external services.
-
-## Status
-
-Both surrogate models — `DelauneyModel` (Delaunay triangulation, WP6) and `NNModel`
-(3-100-1 MLP) — currently return `0.0` from their `computeIncrementLOCA` body. The
-full physics call path (driver → EOS → ROM → accumulation → CSV) is wired and
-exercised end-to-end on real MS-13 inputs; the surrogate query itself is gated on
-the **MMM surrogate training database** (sample points in `(r, α, P_norm, FGR)`
-space) being delivered. The drop-in points for that data are:
-
-- `DelauneyModel::computeIncrementLOCA` in `src/DelauneyModel.cxx`
-- `NNModel::computeIncrementLOCA` in `src/NNModel.cxx` (forward pass already
-  implemented; only the final `return` is gated)
-
-## License
-
-LGPL v3 — see [LICENSE](LICENSE).
-
-## References
-
-- I. Ramière, T. Barani, B. Michel — *Surrogate models for fuel overfragmentation
-  based on MMM calculations*, OperaHPC WP6 (2026).
-- B. Michel, T. Barani, I. Ramière — *Fission gas release and fuel fragmentation in
-  HBS microstructure during a LOCA in a VVER*, OperaHPC WP7.3 (2026).
-- L. Van Brutzel, E. Castelier — *Equation of state for helium-xenon gas
-  mixture studied by molecular dynamics simulations*, J. Nucl. Mater.
-  **586** (2023) 154654. https://doi.org/10.1016/j.jnucmat.2023.154654
-
-## For AI coding agents
-
-See [AGENTS.md](AGENTS.md) for the conventions, gotchas, and exact interfaces an
-agent must respect when editing this repo.
+At 0.75 µm radius and 5% HBS porosity, the critical pressure in slice 14
+at the thermal peak is **454.64 MPa**, while the pore pressure is
+**214.98 MPa**. No cell ruptures by the Jernkvist criterion. The continuous
+ROM gives **0.00145% of rod-produced gas** in the same fixed-radius run.
